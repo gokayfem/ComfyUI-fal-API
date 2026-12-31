@@ -37,11 +37,22 @@ def test_shipped_h3_shared_control_widgets_and_api_arguments(model, factory_mod,
     assert widgets["duration"][1]["min"] == duration["min"]
     assert widgets["duration"][1]["max"] == duration["max"]
     assert widgets["duration"][1]["default"] == duration["default"]
-    bucket = "required" if "h3-max" in model["endpoint_id"] else "optional"
-    assert "prompt_expansion_mode" in inputs[bucket]
-    assert widgets["prompt_expansion_mode"][0] == "STRING"
-    assert "balanced" in widgets["prompt_expansion_mode"][1]["fal_suggestions"]
-    assert "quality" in widgets["prompt_expansion_mode"][1]["fal_suggestions"]
+    # The endpoint schema controls both requiredness and whether this is a
+    # closed enum or a free-text field with suggestions, even within H3 Max.
+    field = "prompt_expansion_mode"
+    expansion = next(inp for inp in model["inputs"] if inp["name"] == field)
+    bucket = "required" if expansion["required"] else "optional"
+    kind, options = inputs[bucket][field]
+    assert options["default"] == expansion["default"] == "balanced"
+    if expansion["type"] == "enum":
+        assert kind == expansion["enum"]
+        choices = kind
+    else:
+        assert expansion["type"] == "string"
+        assert kind == "STRING"
+        choices = options["fal_suggestions"]
+        assert choices == expansion["suggestions"]
+    assert {"balanced", "quality"} <= set(choices)
     resolution = "1080P" if "h3-max" in model["endpoint_id"] else "2K"
     assert resolution in widgets["resolution"][0]
     seconds = duration["default"]
