@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import lru_cache
 from typing import Any
 
 from ..fal_utils import (
@@ -19,6 +20,14 @@ from .outputs import find_url
 
 ANY_ENDPOINT_KEY = "FalAnyEndpoint_fal"
 ANY_ENDPOINT_DISPLAY_NAME = "Fal Any Endpoint (fal)"
+
+# Where a connected input goes when the endpoint lacks the default field, in
+# order of preference. Names ending in "_urls" take a list.
+_ALTERNATIVE_FIELDS = {
+    "image": ("start_image_url", "first_image_url", "image_urls", "reference_image_urls"),
+    "video": ("video_urls",),
+    "audio": ("audio_urls",),
+}
 
 
 def _validated_endpoint(endpoint_id: str) -> str:
@@ -60,6 +69,70 @@ def _media_overlay(
     return overlay
 
 
+@lru_cache(maxsize=1)
+def _registry_inputs() -> dict[str, tuple[dict[str, Any], ...]]:
+    """{endpoint_id: input specs} from the model registry snapshot."""
+    # Imported lazily: registry_loader imports this module.
+    from .registry_loader import _read_models
+
+    return {
+        str(model["endpoint_id"]): tuple(model.get("inputs") or ())
+        for model in _read_models()
+        if model.get("endpoint_id")
+    }
+
+
+def _plan_media_fields(endpoint_id: str, connected: dict[str, bool]) -> dict[str, str]:
+    """Pick the field for connected media the endpoint's default names miss.
+
+    Returns {input name: alternative field}; inputs whose default field exists
+    are left out. Raises when an input fits no field: depending on the endpoint,
+    sending it anyway is either a 422 or a billed run that ignored the media.
+    Endpoints that are not in the registry are never checked.
+    """
+    specs = _registry_inputs().get(endpoint_id)
+    if not specs:
+        return {}
+    accepted = {str(spec.get("name")) for spec in specs}
+    plan: dict[str, str] = {}
+    for name in ("image", "image_2", "video", "audio"):
+        if not connected.get(name):
+            continue
+        if name == "image_2":
+            defaults = {"image_urls"}
+        elif name == "image" and connected.get("image_2"):
+            defaults = {"image_url", "image_urls"}
+        else:
+            defaults = {f"{name}_url"}
+        if accepted & defaults:
+            continue
+        field = next((f for f in _ALTERNATIVE_FIELDS.get(name, ()) if f in accepted), None)
+        if field is None:
+            kind = "image" if name == "image_2" else name
+            fields = [str(s.get("name")) for s in specs if s.get("media_kind") == kind]
+            raise FalApiError(
+                endpoint_id,
+                f"The connected '{name}' has no matching field on this endpoint. "
+                + (
+                    f"Its {kind} fields are: {', '.join(fields)}. Set one in "
+                    f"'arguments_json' and disconnect '{name}'."
+                    if fields
+                    else f"It takes no {kind} input, so disconnect '{name}'."
+                ),
+            )
+        plan[name] = field
+    return plan
+
+
+def _apply_media_plan(overlay: dict[str, Any], plan: dict[str, str]) -> dict[str, Any]:
+    """Move uploaded URLs from their default fields to the planned ones."""
+    for name, field in plan.items():
+        url = overlay[f"{name}_url"]
+        overlay = {key: value for key, value in overlay.items() if key != f"{name}_url"}
+        overlay[field] = [url] if field.endswith("_urls") else url
+    return overlay
+
+
 def build_overlay_arguments(
     endpoint_id: str,
     arguments_json: str,
@@ -72,10 +145,18 @@ def build_overlay_arguments(
     """Merge free-form JSON arguments with uploaded media inputs and seed.
 
     Connected media inputs win over matching keys in the JSON
-    (image_url, image_urls, video_url, audio_url, seed).
+    (image_url, image_urls, video_url, audio_url, seed). When the registry shows
+    the endpoint names its media fields differently, they go there instead.
     """
     parsed = _parse_arguments_json(endpoint_id, arguments_json)
-    overlay = _media_overlay(image, image_2, video, audio, seed)
+    connected = {
+        "image": image is not None,
+        "image_2": image is not None and image_2 is not None,
+        "video": video is not None,
+        "audio": audio is not None,
+    }
+    plan = _plan_media_fields(endpoint_id, connected)  # before paying for uploads
+    overlay = _apply_media_plan(_media_overlay(image, image_2, video, audio, seed), plan)
     return {**parsed, **overlay}
 
 
@@ -164,7 +245,7 @@ class FalAnyEndpoint:
                 ),
             },
             "optional": {
-                "image": ("IMAGE", {"tooltip": "Uploaded and sent as image_url"}),
+                "image": ("IMAGE", {"tooltip": "Uploaded and sent as image_url, or as the endpoint's own image field (e.g. start_image_url)"}),
                 "image_2": (
                     "IMAGE",
                     {

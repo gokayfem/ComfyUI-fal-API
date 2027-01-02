@@ -91,7 +91,7 @@ class FalSubmit:
                 ),
             },
             "optional": {
-                "image": ("IMAGE", {"tooltip": "Uploaded and sent as image_url"}),
+                "image": ("IMAGE", {"tooltip": "Uploaded and sent as image_url, or as the endpoint's own image field (e.g. start_image_url)"}),
                 "image_2": (
                     "IMAGE",
                     {
